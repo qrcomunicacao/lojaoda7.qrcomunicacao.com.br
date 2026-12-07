@@ -1,0 +1,8 @@
+{
+  "name": "lojaoda7.qrcomunicacao.com.br",
+  "description": "Catálogo digital e pedidos direto no WhatsApp para condomínios em Araraquara/SP. Produtos de limpeza, lavanderia, piscina e utilidades.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
