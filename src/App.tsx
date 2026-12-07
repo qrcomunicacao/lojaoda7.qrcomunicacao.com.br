@@ -13,7 +13,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { Footer } from './components/Footer';
 import { ALL_PRODUCTS } from './data/products';
 import { CATEGORIES, STORE_INFO } from './data/categories';
-import { Product, ProductVariant, CartItem, DeliveryDetails, CategoryId } from './types/catalog';
+import { Product, ProductVariant, CartItem, DeliveryDetails, CategoryId, CategoryInfo } from './types/catalog';
 import { formatCurrency, generateWhatsAppOrderMessage, generateWhatsAppOrderUrl } from './utils/whatsapp';
 
 const DEFAULT_DELIVERY: DeliveryDetails = {
@@ -52,6 +52,7 @@ export default function App() {
 
   // Catalog state loaded from backend (MySQL Hostinger or local fallback)
   const [products, setProducts] = useState<Product[]>(ALL_PRODUCTS);
+  const [categories, setCategories] = useState<CategoryInfo[]>(CATEGORIES);
 
   // Modals state
   const [isCartOpen, setIsCartOpen] = useState(false);
@@ -61,7 +62,7 @@ export default function App() {
   const [isSuccessModalOpen, setIsSuccessModalOpen] = useState(false);
   const isAdminPath = () =>
     typeof window !== 'undefined' &&
-    window.location.pathname.replace(/\/+$/, '').toLowerCase() === '/admin';
+    window.location.pathname.replace(/\/+$/, '').toLowerCase() === '/adm-site';
 
   const [isAdminOpen, setIsAdminOpen] = useState<boolean>(isAdminPath);
   const [lastOrderTotal, setLastOrderTotal] = useState(0);
@@ -79,7 +80,7 @@ export default function App() {
   const handleOpenAdmin = useCallback(() => {
     setIsAdminOpen(true);
     if (typeof window !== 'undefined' && !isAdminPath()) {
-      window.history.pushState({}, '', '/admin');
+      window.history.pushState({}, '', '/adm-site');
     }
   }, []);
 
@@ -92,15 +93,24 @@ export default function App() {
 
   const loadCatalog = useCallback(async () => {
     try {
-      const res = await fetch('/api/products');
-      if (res.ok) {
-        const data = (await res.json()) as { products?: Product[] };
+      const [prodRes, catRes] = await Promise.all([
+        fetch('/api/products'),
+        fetch('/api/categories'),
+      ]);
+      if (prodRes.ok) {
+        const data = (await prodRes.json()) as { products?: Product[] };
         if (Array.isArray(data.products)) {
           setProducts(data.products);
         }
       }
+      if (catRes.ok) {
+        const data = (await catRes.json()) as { categories?: CategoryInfo[] };
+        if (Array.isArray(data.categories)) {
+          setCategories(data.categories);
+        }
+      }
     } catch {
-      // Fallback to local ALL_PRODUCTS already initialized
+      // Fallback to local ALL_PRODUCTS / CATEGORIES already initialized
     }
   }, []);
 
@@ -135,22 +145,42 @@ export default function App() {
     return cart.reduce((sum, item) => sum + item.quantity, 0);
   }, [cart]);
 
-  // Category counts
+  // Category counts (including child subcategories in parent totals)
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     products.forEach((p) => {
       counts[p.category] = (counts[p.category] || 0) + 1;
     });
-    return counts;
-  }, [products]);
+    const aggregated: Record<string, number> = { ...counts };
+    categories.forEach((cat) => {
+      if (!cat.parentId) {
+        const children = categories.filter((sub) => sub.parentId === cat.id);
+        if (children.length > 0) {
+          aggregated[cat.id] =
+            (counts[cat.id] || 0) +
+            children.reduce((sum, sub) => sum + (counts[sub.id] || 0), 0);
+        }
+      }
+    });
+    return aggregated;
+  }, [products, categories]);
 
   // Filtered & Sorted products
   const filteredProducts = useMemo(() => {
     let result = products;
 
-    // Filter by category
+    // Filter by category (or parent category + its subcategories)
     if (selectedCategory) {
-      result = result.filter((p) => p.category === selectedCategory);
+      const childIds = categories
+        .filter((c) => c.parentId === selectedCategory)
+        .map((c) => c.id);
+      if (childIds.length > 0) {
+        result = result.filter(
+          (p) => p.category === selectedCategory || childIds.includes(p.category)
+        );
+      } else {
+        result = result.filter((p) => p.category === selectedCategory);
+      }
     }
 
     // Filter by search query (Code, Name, Fragrance, Description)
@@ -187,7 +217,22 @@ export default function App() {
       }
       return 0;
     });
-  }, [products, selectedCategory, searchQuery, sortBy]);
+  }, [products, categories, selectedCategory, searchQuery, sortBy]);
+
+  const handleSelectCategoryAndScroll = useCallback((id: CategoryId | null) => {
+    setSelectedCategory(id);
+    requestAnimationFrame(() => {
+      const el = document.getElementById('catalogo-section');
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  }, []);
+
+  const handleLogoResetToTop = useCallback(() => {
+    setSelectedCategory(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   // Cart operations
   const handleAddToCart = (
@@ -273,8 +318,13 @@ export default function App() {
   };
 
   const currentCategoryInfo = useMemo(() => {
-    return CATEGORIES.find((c) => c.id === selectedCategory) || null;
-  }, [selectedCategory]);
+    return categories.find((c) => c.id === selectedCategory) || null;
+  }, [categories, selectedCategory]);
+
+  const parentCategoryInfo = useMemo(() => {
+    if (!currentCategoryInfo?.parentId) return null;
+    return categories.find((c) => c.id === currentCategoryInfo.parentId) || null;
+  }, [categories, currentCategoryInfo]);
 
   if (isAdminOpen) {
     return (
@@ -295,11 +345,14 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans text-slate-900 antialiased selection:bg-emerald-100 selection:text-emerald-900">
       {/* Top Header */}
       <Header
+        categories={categories}
+        selectedCategory={selectedCategory}
         cartCount={cartCount}
         cartTotal={cartTotal}
         onOpenCart={() => setIsCartOpen(true)}
         onOpenPdf={() => handleOpenPdfPage(1)}
-        onSelectCategory={setSelectedCategory}
+        onSelectCategory={handleSelectCategoryAndScroll}
+        onLogoClick={handleLogoResetToTop}
       />
 
       {/* Main Content */}
@@ -314,9 +367,10 @@ export default function App() {
         />
 
         {/* Catalog Section Anchor */}
-        <section id="catalogo-section" className="scroll-mt-36">
+        <section id="catalogo-section" className="scroll-mt-24 md:scroll-mt-36">
           {/* Sticky Category Bar and Search */}
           <CategoryFilter
+            categories={categories}
             selectedCategory={selectedCategory}
             onSelectCategory={setSelectedCategory}
             searchQuery={searchQuery}
@@ -331,7 +385,16 @@ export default function App() {
             {/* Active Category Header or Search Result Status */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-4">
               <div>
-                <h2 className="text-xl sm:text-2xl font-bold text-slate-900 brand-font flex items-center gap-2">
+                <h2 className="text-xl sm:text-2xl font-bold text-slate-900 brand-font flex flex-wrap items-center gap-2">
+                  {parentCategoryInfo && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCategory(parentCategoryInfo.id)}
+                      className="text-sm font-semibold text-emerald-700 hover:text-emerald-900 cursor-pointer"
+                    >
+                      {parentCategoryInfo.name} &rsaquo;
+                    </button>
+                  )}
                   <span>{currentCategoryInfo ? currentCategoryInfo.name : 'Todos os Produtos'}</span>
                   <span className="text-sm font-normal text-slate-500 tabular-nums">
                     ({filteredProducts.length} itens encontrados)
@@ -499,6 +562,7 @@ export default function App() {
 
       {/* Footer */}
       <Footer
+        categories={categories}
         onOpenPdf={() => handleOpenPdfPage(1)}
         onOpenAdmin={handleOpenAdmin}
         onSelectCategory={(id) => {

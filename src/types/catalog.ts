@@ -20,15 +20,7 @@ export interface Product {
   imageUrl?: string;
 }
 
-export type CategoryId =
-  | 'limpeza-casa'
-  | 'pisos-especifica'
-  | 'roupas-lavanderia'
-  | 'perfumes-cuidados'
-  | 'mops-acessorios'
-  | 'panos-escovas-esponjas'
-  | 'sacos-lixo'
-  | 'piscina';
+export type CategoryId = string;
 
 export interface CategoryInfo {
   id: CategoryId;
@@ -38,6 +30,9 @@ export interface CategoryInfo {
   pageRange: string;
   iconName: string;
   badgeColor: string;
+  parentId?: string | null;
+  sortOrder?: number;
+  active?: boolean;
 }
 
 export interface CartItem {

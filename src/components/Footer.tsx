@@ -1,14 +1,24 @@
 import React from 'react';
 import { Phone, MapPin, Truck, FileText, Database } from 'lucide-react';
 import { STORE_INFO, CATEGORIES } from '../data/categories';
+import type { CategoryInfo } from '../types/catalog';
 
 interface FooterProps {
+  categories?: CategoryInfo[];
   onOpenPdf: () => void;
   onSelectCategory: (id: string | null) => void;
   onOpenAdmin: () => void;
 }
 
-export const Footer: React.FC<FooterProps> = ({ onOpenPdf, onSelectCategory, onOpenAdmin }) => {
+export const Footer: React.FC<FooterProps> = ({
+  categories = CATEGORIES,
+  onOpenPdf,
+  onSelectCategory,
+  onOpenAdmin,
+}) => {
+  const splitIdx = Math.ceil(categories.length / 2);
+  const firstCol = categories.slice(0, splitIdx);
+  const secondCol = categories.slice(splitIdx);
   return (
     <footer className="bg-slate-900 text-slate-300 border-t border-slate-800 pt-12 pb-8 px-4 sm:px-6 lg:px-8">
       <div className="max-w-7xl mx-auto space-y-10">
@@ -46,7 +56,7 @@ export const Footer: React.FC<FooterProps> = ({ onOpenPdf, onSelectCategory, onO
               Categorias do Catálogo
             </h4>
             <ul className="space-y-1.5 text-xs text-slate-400">
-              {CATEGORIES.slice(0, 5).map((cat) => (
+              {firstCol.map((cat) => (
                 <li key={cat.id}>
                   <button
                     onClick={() => onSelectCategory(cat.id)}
@@ -64,7 +74,7 @@ export const Footer: React.FC<FooterProps> = ({ onOpenPdf, onSelectCategory, onO
               Mais Seções
             </h4>
             <ul className="space-y-1.5 text-xs text-slate-400">
-              {CATEGORIES.slice(5).map((cat) => (
+              {secondCol.map((cat) => (
                 <li key={cat.id}>
                   <button
                     onClick={() => onSelectCategory(cat.id)}

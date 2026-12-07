@@ -1,9 +1,24 @@
 import mysql from 'mysql2/promise';
 import type { Pool, RowDataPacket, ResultSetHeader } from 'mysql2/promise';
 import { ALL_PRODUCTS } from '../src/data/products.ts';
-import type { CategoryId, Product, ProductVariant } from '../src/types/catalog.ts';
+import { CATEGORIES } from '../src/data/categories.ts';
+import type { CategoryId, CategoryInfo, Product, ProductVariant } from '../src/types/catalog.ts';
 
 export type OrderStatus = 'novo' | 'separado' | 'entregue' | 'cancelado';
+export type AdminRole = 'admin' | 'operador';
+
+export interface StoredAdminUser {
+  id: number;
+  name: string;
+  email: string;
+  role: AdminRole;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface StoredAdminUserWithHash extends StoredAdminUser {
+  passwordHash: string;
+}
 
 export interface StoredOrderItem {
   id?: number;
@@ -105,6 +120,32 @@ CREATE TABLE IF NOT EXISTS product_images (
   mime_type VARCHAR(64) NOT NULL,
   image_data LONGBLOB NOT NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS categories (
+  id VARCHAR(64) PRIMARY KEY,
+  name VARCHAR(120) NOT NULL,
+  short_name VARCHAR(60) NOT NULL,
+  description VARCHAR(500) NULL,
+  page_range VARCHAR(32) NOT NULL DEFAULT '-',
+  icon_name VARCHAR(40) NOT NULL DEFAULT 'Sparkles',
+  badge_color VARCHAR(32) NOT NULL DEFAULT 'emerald',
+  parent_id VARCHAR(64) NULL,
+  sort_order INT NOT NULL DEFAULT 0,
+  active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS admin_users (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  name VARCHAR(120) NOT NULL,
+  email VARCHAR(160) NOT NULL UNIQUE,
+  password_hash VARCHAR(255) NOT NULL,
+  role VARCHAR(32) NOT NULL DEFAULT 'operador',
+  active TINYINT(1) NOT NULL DEFAULT 1,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`;
 
 let pool: Pool | null = null;
@@ -117,6 +158,14 @@ const memoryProducts: Array<Product & { active?: boolean }> = ALL_PRODUCTS.map((
   active: true,
   variants: p.variants.map((v) => ({ ...v })),
 }));
+const memoryCategories: Array<CategoryInfo & { parentId: string | null; sortOrder: number; active: boolean }> = CATEGORIES.map((c, idx) => ({
+  ...c,
+  parentId: c.parentId ?? null,
+  sortOrder: idx + 1,
+  active: true,
+}));
+const memoryAdminUsers: StoredAdminUserWithHash[] = [];
+let memoryAdminUserCounter = 1;
 const memoryOrders: StoredOrder[] = [];
 let memoryOrderCounter = 1;
 const memorySettings = new Map<string, string>();
@@ -206,7 +255,32 @@ export async function ensureSchemaAndSeed(): Promise<{ connected: boolean; seede
         for (const stmt of statements) {
           await conn.query(stmt);
         }
+        // Safe migration for existing installations without parent_id column
+        try {
+          const [colRows] = await conn.query<RowDataPacket[]>(
+            "SHOW COLUMNS FROM categories LIKE 'parent_id'"
+          );
+          if (colRows.length === 0) {
+            await conn.query('ALTER TABLE categories ADD COLUMN parent_id VARCHAR(64) NULL AFTER badge_color');
+          }
+        } catch {
+          // ignore if already exists
+        }
         schemaInitialized = true;
+      }
+
+      const [catRows] = await conn.query<RowDataPacket[]>('SELECT COUNT(*) AS cnt FROM categories');
+      const catCount = Number(catRows[0]?.cnt ?? 0);
+      if (catCount === 0) {
+        for (let i = 0; i < CATEGORIES.length; i++) {
+          const c = CATEGORIES[i];
+          await conn.execute(
+            `INSERT INTO categories
+              (id, name, short_name, description, page_range, icon_name, badge_color, sort_order, active)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+            [c.id, c.name, c.shortName, c.description ?? '', c.pageRange || '-', c.iconName, c.badgeColor, i + 1]
+          );
+        }
       }
 
       const [rows] = await conn.query<RowDataPacket[]>('SELECT COUNT(*) AS cnt FROM products');
@@ -698,6 +772,489 @@ export async function setSetting(key: string, value: string): Promise<void> {
   memorySettings.set(key, value);
 }
 
+function rowToCategory(
+  row: RowDataPacket
+): CategoryInfo & { parentId: string | null; sortOrder: number; active: boolean } {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    shortName: String(row.short_name || row.name),
+    description: row.description ? String(row.description) : '',
+    pageRange: row.page_range ? String(row.page_range) : '-',
+    iconName: row.icon_name ? String(row.icon_name) : 'Sparkles',
+    badgeColor: row.badge_color ? String(row.badge_color) : 'emerald',
+    parentId: row.parent_id ? String(row.parent_id) : null,
+    sortOrder: Number(row.sort_order) || 0,
+    active: Boolean(row.active),
+  };
+}
+
+export async function getActiveCategories(): Promise<{
+  categories: CategoryInfo[];
+  source: 'mysql' | 'local';
+}> {
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [rows] = await db.query<RowDataPacket[]>(
+        'SELECT * FROM categories WHERE active = 1 ORDER BY sort_order ASC, name ASC'
+      );
+      return { categories: rows.map(rowToCategory), source: 'mysql' };
+    } catch {
+      // Fall through to local
+    }
+  }
+  const active = [...memoryCategories]
+    .filter((c) => c.active !== false)
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, 'pt-BR'));
+  return { categories: active, source: 'local' };
+}
+
+export async function getAllCategoriesAdmin(): Promise<{
+  categories: Array<CategoryInfo & { parentId: string | null; sortOrder: number; active: boolean; productCount: number }>;
+  source: 'mysql' | 'local';
+}> {
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [rows] = await db.query<RowDataPacket[]>(
+        'SELECT * FROM categories ORDER BY sort_order ASC, name ASC'
+      );
+      const [countRows] = await db.query<RowDataPacket[]>(
+        'SELECT category, COUNT(*) AS cnt FROM products GROUP BY category'
+      );
+      const counts = new Map<string, number>();
+      for (const r of countRows) {
+        counts.set(String(r.category), Number(r.cnt) || 0);
+      }
+      return {
+        categories: rows.map((r) => {
+          const cat = rowToCategory(r);
+          return { ...cat, productCount: counts.get(cat.id) ?? 0 };
+        }),
+        source: 'mysql',
+      };
+    } catch {
+      // Fall through
+    }
+  }
+  const counts = new Map<string, number>();
+  for (const p of memoryProducts) {
+    counts.set(p.category, (counts.get(p.category) ?? 0) + 1);
+  }
+  const sorted = [...memoryCategories]
+    .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, 'pt-BR'))
+    .map((c) => ({ ...c, productCount: counts.get(c.id) ?? 0 }));
+  return { categories: sorted, source: 'local' };
+}
+
+export async function upsertCategory(input: {
+  id: string;
+  name: string;
+  shortName: string;
+  description: string;
+  pageRange: string;
+  iconName: string;
+  badgeColor: string;
+  parentId?: string | null;
+  sortOrder: number;
+  active: boolean;
+}): Promise<{
+  category: CategoryInfo & { parentId: string | null; sortOrder: number; active: boolean };
+  source: 'mysql' | 'local';
+}> {
+  const category = {
+    id: input.id,
+    name: input.name,
+    shortName: input.shortName,
+    description: input.description,
+    pageRange: input.pageRange || '-',
+    iconName: input.iconName || 'Sparkles',
+    badgeColor: input.badgeColor || 'emerald',
+    parentId: input.parentId || null,
+    sortOrder: input.sortOrder,
+    active: input.active,
+  };
+
+  const db = getPool();
+  if (db) {
+    await ensureSchemaAndSeed();
+    await db.execute(
+      `INSERT INTO categories
+        (id, name, short_name, description, page_range, icon_name, badge_color, parent_id, sort_order, active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+        name = VALUES(name),
+        short_name = VALUES(short_name),
+        description = VALUES(description),
+        page_range = VALUES(page_range),
+        icon_name = VALUES(icon_name),
+        badge_color = VALUES(badge_color),
+        parent_id = VALUES(parent_id),
+        sort_order = VALUES(sort_order),
+        active = VALUES(active)`,
+      [
+        category.id,
+        category.name,
+        category.shortName,
+        category.description,
+        category.pageRange,
+        category.iconName,
+        category.badgeColor,
+        category.parentId,
+        category.sortOrder,
+        category.active ? 1 : 0,
+      ]
+    );
+    return { category, source: 'mysql' };
+  }
+
+  const idx = memoryCategories.findIndex((c) => c.id === category.id);
+  if (idx >= 0) {
+    memoryCategories[idx] = category;
+  } else {
+    memoryCategories.push(category);
+  }
+  return { category, source: 'local' };
+}
+
+export async function toggleCategoryActiveInDb(
+  categoryId: string,
+  active: boolean
+): Promise<{ updated: boolean; source: 'mysql' | 'local' }> {
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [res] = await db.execute<ResultSetHeader>(
+        'UPDATE categories SET active = ? WHERE id = ?',
+        [active ? 1 : 0, categoryId]
+      );
+      return { updated: res.affectedRows > 0, source: 'mysql' };
+    } catch {
+      // Fall through
+    }
+  }
+  const target = memoryCategories.find((c) => c.id === categoryId);
+  if (target) {
+    target.active = active;
+    return { updated: true, source: 'local' };
+  }
+  return { updated: false, source: 'local' };
+}
+
+export async function deleteCategoryInDb(
+  categoryId: string
+): Promise<{ deleted: boolean; reason?: string; source: 'mysql' | 'local' }> {
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [subRows] = await db.query<RowDataPacket[]>(
+        'SELECT COUNT(*) AS cnt FROM categories WHERE parent_id = ?',
+        [categoryId]
+      );
+      const subCount = Number(subRows[0]?.cnt ?? 0);
+      if (subCount > 0) {
+        return {
+          deleted: false,
+          reason: `Não é possível excluir: existem ${subCount} subcategoria(s) vinculadas. Exclua ou mova as subcategorias antes.`,
+          source: 'mysql',
+        };
+      }
+      const [countRows] = await db.query<RowDataPacket[]>(
+        'SELECT COUNT(*) AS cnt FROM products WHERE category = ?',
+        [categoryId]
+      );
+      const linkedCount = Number(countRows[0]?.cnt ?? 0);
+      if (linkedCount > 0) {
+        return {
+          deleted: false,
+          reason: `Não é possível excluir: existem ${linkedCount} produto(s) vinculados a esta categoria. Mova-os para outra categoria antes.`,
+          source: 'mysql',
+        };
+      }
+      const [res] = await db.execute<ResultSetHeader>('DELETE FROM categories WHERE id = ?', [categoryId]);
+      return { deleted: res.affectedRows > 0, source: 'mysql' };
+    } catch {
+      // Fall through
+    }
+  }
+  const subCount = memoryCategories.filter((c) => c.parentId === categoryId).length;
+  if (subCount > 0) {
+    return {
+      deleted: false,
+      reason: `Não é possível excluir: existem ${subCount} subcategoria(s) vinculadas. Exclua ou mova as subcategorias antes.`,
+      source: 'local',
+    };
+  }
+  const linkedCount = memoryProducts.filter((p) => p.category === categoryId).length;
+  if (linkedCount > 0) {
+    return {
+      deleted: false,
+      reason: `Não é possível excluir: existem ${linkedCount} produto(s) vinculados a esta categoria. Mova-os para outra categoria antes.`,
+      source: 'local',
+    };
+  }
+  const idx = memoryCategories.findIndex((c) => c.id === categoryId);
+  if (idx >= 0) {
+    memoryCategories.splice(idx, 1);
+    return { deleted: true, source: 'local' };
+  }
+  return { deleted: false, source: 'local' };
+}
+
+function rowToAdminUser(row: RowDataPacket): StoredAdminUser {
+  const rawRole = String(row.role || 'operador').trim().toLowerCase();
+  return {
+    id: Number(row.id),
+    name: String(row.name || ''),
+    email: String(row.email || ''),
+    role: rawRole === 'admin' ? 'admin' : 'operador',
+    active: Boolean(row.active),
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at || ''),
+  };
+}
+
+export async function listAdminUsersFromDb(): Promise<{
+  users: StoredAdminUser[];
+  source: 'mysql' | 'local';
+}> {
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [rows] = await db.query<RowDataPacket[]>(
+        'SELECT id, name, email, role, active, created_at FROM admin_users ORDER BY id ASC'
+      );
+      return { users: rows.map(rowToAdminUser), source: 'mysql' };
+    } catch {
+      // Fall through
+    }
+  }
+  return {
+    users: memoryAdminUsers.map(({ passwordHash: _hash, ...rest }) => rest),
+    source: 'local',
+  };
+}
+
+export async function findAdminUserByEmail(email: string): Promise<StoredAdminUserWithHash | null> {
+  const normalized = email.trim().toLowerCase();
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [rows] = await db.query<RowDataPacket[]>(
+        'SELECT id, name, email, password_hash, role, active, created_at FROM admin_users WHERE LOWER(email) = ? LIMIT 1',
+        [normalized]
+      );
+      if (rows.length > 0) {
+        return {
+          ...rowToAdminUser(rows[0]),
+          passwordHash: String(rows[0].password_hash || ''),
+        };
+      }
+      return null;
+    } catch {
+      // Fall through
+    }
+  }
+  return memoryAdminUsers.find((u) => u.email.toLowerCase() === normalized) ?? null;
+}
+
+export async function countAdminUsers(): Promise<number> {
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [rows] = await db.query<RowDataPacket[]>('SELECT COUNT(*) AS cnt FROM admin_users');
+      return Number(rows[0]?.cnt ?? 0);
+    } catch {
+      // Fall through
+    }
+  }
+  return memoryAdminUsers.length;
+}
+
+export async function createAdminUserInDb(data: {
+  name: string;
+  email: string;
+  passwordHash: string;
+  role: AdminRole;
+  active: boolean;
+}): Promise<{ ok: boolean; user?: StoredAdminUser; error?: string; source: 'mysql' | 'local' }> {
+  const normalizedEmail = data.email.trim().toLowerCase();
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [existing] = await db.query<RowDataPacket[]>(
+        'SELECT id FROM admin_users WHERE LOWER(email) = ? LIMIT 1',
+        [normalizedEmail]
+      );
+      if (existing.length > 0) {
+        return { ok: false, error: 'Já existe um usuário com este login/e-mail.', source: 'mysql' };
+      }
+      const [res] = await db.execute<ResultSetHeader>(
+        'INSERT INTO admin_users (name, email, password_hash, role, active) VALUES (?, ?, ?, ?, ?)',
+        [data.name.trim(), normalizedEmail, data.passwordHash, data.role, data.active ? 1 : 0]
+      );
+      return {
+        ok: true,
+        user: {
+          id: res.insertId,
+          name: data.name.trim(),
+          email: normalizedEmail,
+          role: data.role,
+          active: data.active,
+          createdAt: new Date().toISOString(),
+        },
+        source: 'mysql',
+      };
+    } catch {
+      // Fall through
+    }
+  }
+
+  if (memoryAdminUsers.some((u) => u.email.toLowerCase() === normalizedEmail)) {
+    return { ok: false, error: 'Já existe um usuário com este login/e-mail.', source: 'local' };
+  }
+  const created: StoredAdminUserWithHash = {
+    id: memoryAdminUserCounter++,
+    name: data.name.trim(),
+    email: normalizedEmail,
+    passwordHash: data.passwordHash,
+    role: data.role,
+    active: data.active,
+    createdAt: new Date().toISOString(),
+  };
+  memoryAdminUsers.push(created);
+  const { passwordHash: _hash, ...user } = created;
+  return { ok: true, user, source: 'local' };
+}
+
+export async function updateAdminUserInDb(
+  id: number,
+  data: {
+    name: string;
+    email: string;
+    role: AdminRole;
+    active: boolean;
+    passwordHash?: string;
+  }
+): Promise<{ ok: boolean; user?: StoredAdminUser; error?: string; source: 'mysql' | 'local' }> {
+  const normalizedEmail = data.email.trim().toLowerCase();
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [dupRows] = await db.query<RowDataPacket[]>(
+        'SELECT id FROM admin_users WHERE LOWER(email) = ? AND id <> ? LIMIT 1',
+        [normalizedEmail, id]
+      );
+      if (dupRows.length > 0) {
+        return { ok: false, error: 'Outro usuário já usa este login/e-mail.', source: 'mysql' };
+      }
+      if (data.passwordHash) {
+        const [res] = await db.execute<ResultSetHeader>(
+          'UPDATE admin_users SET name = ?, email = ?, role = ?, active = ?, password_hash = ? WHERE id = ?',
+          [data.name.trim(), normalizedEmail, data.role, data.active ? 1 : 0, data.passwordHash, id]
+        );
+        if (res.affectedRows === 0) {
+          return { ok: false, error: 'Usuário não encontrado.', source: 'mysql' };
+        }
+      } else {
+        const [res] = await db.execute<ResultSetHeader>(
+          'UPDATE admin_users SET name = ?, email = ?, role = ?, active = ? WHERE id = ?',
+          [data.name.trim(), normalizedEmail, data.role, data.active ? 1 : 0, id]
+        );
+        if (res.affectedRows === 0) {
+          return { ok: false, error: 'Usuário não encontrado.', source: 'mysql' };
+        }
+      }
+      const [rows] = await db.query<RowDataPacket[]>(
+        'SELECT id, name, email, role, active, created_at FROM admin_users WHERE id = ? LIMIT 1',
+        [id]
+      );
+      return {
+        ok: true,
+        user: rows[0] ? rowToAdminUser(rows[0]) : undefined,
+        source: 'mysql',
+      };
+    } catch {
+      // Fall through
+    }
+  }
+
+  const idx = memoryAdminUsers.findIndex((u) => u.id === id);
+  if (idx < 0) {
+    return { ok: false, error: 'Usuário não encontrado.', source: 'local' };
+  }
+  if (memoryAdminUsers.some((u) => u.email.toLowerCase() === normalizedEmail && u.id !== id)) {
+    return { ok: false, error: 'Outro usuário já usa este login/e-mail.', source: 'local' };
+  }
+  const current = memoryAdminUsers[idx];
+  const updated: StoredAdminUserWithHash = {
+    ...current,
+    name: data.name.trim(),
+    email: normalizedEmail,
+    role: data.role,
+    active: data.active,
+    passwordHash: data.passwordHash || current.passwordHash,
+  };
+  memoryAdminUsers[idx] = updated;
+  const { passwordHash: _hash, ...user } = updated;
+  return { ok: true, user, source: 'local' };
+}
+
+export async function toggleAdminUserActiveInDb(
+  id: number,
+  active: boolean
+): Promise<{ updated: boolean; source: 'mysql' | 'local' }> {
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [res] = await db.execute<ResultSetHeader>(
+        'UPDATE admin_users SET active = ? WHERE id = ?',
+        [active ? 1 : 0, id]
+      );
+      return { updated: res.affectedRows > 0, source: 'mysql' };
+    } catch {
+      // Fall through
+    }
+  }
+  const target = memoryAdminUsers.find((u) => u.id === id);
+  if (target) {
+    target.active = active;
+    return { updated: true, source: 'local' };
+  }
+  return { updated: false, source: 'local' };
+}
+
+export async function deleteAdminUserInDb(
+  id: number
+): Promise<{ deleted: boolean; source: 'mysql' | 'local' }> {
+  const db = getPool();
+  if (db) {
+    try {
+      await ensureSchemaAndSeed();
+      const [res] = await db.execute<ResultSetHeader>('DELETE FROM admin_users WHERE id = ?', [id]);
+      return { deleted: res.affectedRows > 0, source: 'mysql' };
+    } catch {
+      // Fall through
+    }
+  }
+  const idx = memoryAdminUsers.findIndex((u) => u.id === id);
+  if (idx >= 0) {
+    memoryAdminUsers.splice(idx, 1);
+    return { deleted: true, source: 'local' };
+  }
+  return { deleted: false, source: 'local' };
+}
+
 function sqlLiteral(value: string | null | undefined): string {
   if (value === null || value === undefined) return 'NULL';
   const escaped = value
@@ -709,6 +1266,21 @@ function sqlLiteral(value: string | null | undefined): string {
 }
 
 export function generateFullHostingerSql(): string {
+  const categoryInserts = CATEGORIES.map((c, idx) => {
+    const values = [
+      sqlLiteral(c.id),
+      sqlLiteral(c.name),
+      sqlLiteral(c.shortName),
+      sqlLiteral(c.description),
+      sqlLiteral(c.pageRange),
+      sqlLiteral(c.iconName),
+      sqlLiteral(c.badgeColor),
+      String(idx + 1),
+      '1',
+    ].join(', ');
+    return `INSERT IGNORE INTO categories (id, name, short_name, description, page_range, icon_name, badge_color, sort_order, active) VALUES (${values});`;
+  });
+
   const inserts = ALL_PRODUCTS.map((p) => {
     const values = [
       sqlLiteral(p.id),
@@ -729,6 +1301,6 @@ export function generateFullHostingerSql(): string {
     return `INSERT IGNORE INTO products (id, code, code_number, name, category, variants_json, fragrances_json, colors_json, description, highlight, page, featured, image_url, active) VALUES (${values});`;
   });
 
-  return `${SCHEMA_SQL}\n\n-- Carga inicial dos ${ALL_PRODUCTS.length} produtos do catalogo Lojao da 7\n${inserts.join('\n')}\n`;
+  return `${SCHEMA_SQL}\n\n-- Carga inicial das categorias\n${categoryInserts.join('\n')}\n\n-- Carga inicial dos ${ALL_PRODUCTS.length} produtos do catalogo Lojao da 7\n${inserts.join('\n')}\n`;
 }
 

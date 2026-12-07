@@ -5,42 +5,70 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
+  createAdminUserInDb,
   createOrderInDb,
+  deleteAdminUserInDb,
+  deleteCategoryInDb,
   ensureSchemaAndSeed,
   generateFullHostingerSql,
+  getActiveCategories,
   getActiveProducts,
+  getAllCategoriesAdmin,
   getAllProductsAdmin,
   getLastConnectionError,
   getProductImageFromDb,
   isMySqlConfigured,
+  listAdminUsersFromDb,
   listOrdersFromDb,
   saveProductImageInDb,
   testMySqlConnection,
+  toggleAdminUserActiveInDb,
+  toggleCategoryActiveInDb,
   toggleProductActiveInDb,
+  updateAdminUserInDb,
   updateOrderStatusInDb,
+  upsertCategory,
   upsertProduct,
 } from './server/db.ts';
-import type { OrderStatus, StoredOrderItem } from './server/db.ts';
+import type { AdminRole, OrderStatus, StoredOrderItem } from './server/db.ts';
 import {
   changeAdminPassword,
   claimFirstAdminAccount,
   getAdminAuthState,
+  getEnvAdminEmail,
+  hashPassword,
   issueAdminToken,
   requireAdmin,
+  requireMasterAdmin,
   verifyAdminLogin,
 } from './server/auth.ts';
 import type { AuthenticatedAdminRequest } from './server/auth.ts';
 import type { CategoryId, ProductVariant } from './src/types/catalog.ts';
 
-const VALID_CATEGORIES = new Set<CategoryId>([
-  'limpeza-casa',
-  'pisos-especifica',
-  'roupas-lavanderia',
-  'perfumes-cuidados',
-  'mops-acessorios',
-  'panos-escovas-esponjas',
-  'sacos-lixo',
-  'piscina',
+const VALID_BADGE_COLORS = new Set([
+  'teal',
+  'amber',
+  'indigo',
+  'rose',
+  'emerald',
+  'blue',
+  'zinc',
+  'cyan',
+  'slate',
+]);
+const VALID_ICONS = new Set([
+  'Sparkles',
+  'Layers',
+  'Shirt',
+  'HeartHandshake',
+  'Wrench',
+  'Brush',
+  'Trash2',
+  'Droplets',
+  'Package',
+  'Tag',
+  'Star',
+  'Grid',
 ]);
 
 const VALID_ORDER_STATUSES = new Set<OrderStatus>(['novo', 'separado', 'entregue', 'cancelado']);
@@ -163,6 +191,15 @@ async function startServer() {
       res.json(result);
     } catch {
       res.status(500).json({ error: 'Erro ao carregar produtos do catálogo.' });
+    }
+  });
+
+  app.get('/api/categories', async (_req: Request, res: Response) => {
+    try {
+      const result = await getActiveCategories();
+      res.json(result);
+    } catch {
+      res.status(500).json({ error: 'Erro ao carregar categorias do catálogo.' });
     }
   });
 
@@ -306,7 +343,11 @@ async function startServer() {
         res.status(400).json({ error: result.error || 'Não foi possível cadastrar o administrador.' });
         return;
       }
-      res.json({ token: result.token, adminEmail: result.adminEmail });
+      res.json({
+        token: result.token,
+        adminEmail: result.adminEmail,
+        adminRole: result.adminRole || 'admin',
+      });
     } catch {
       res.status(500).json({ error: 'Erro ao configurar acesso administrativo.' });
     }
@@ -321,14 +362,15 @@ async function startServer() {
         res.status(401).json({ error: 'E-mail ou senha incorretos.' });
         return;
       }
-      res.json({ token: issueAdminToken(result.adminEmail), adminEmail: result.adminEmail });
+      const role = result.adminRole || 'admin';
+      res.json({ token: issueAdminToken(result.adminEmail, role), adminEmail: result.adminEmail, adminRole: role });
     } catch {
       res.status(500).json({ error: 'Erro ao validar acesso.' });
     }
   });
 
   app.get('/api/admin/me', requireAdmin, (req: AuthenticatedAdminRequest, res: Response) => {
-    res.json({ email: req.adminEmail || '' });
+    res.json({ email: req.adminEmail || '', role: req.adminRole || 'admin' });
   });
 
   app.post('/api/admin/change-password', requireAdmin, async (req: Request, res: Response) => {
@@ -526,8 +568,9 @@ async function startServer() {
         res.status(400).json({ error: 'Nome do produto é obrigatório.' });
         return;
       }
-      if (!VALID_CATEGORIES.has(category)) {
-        res.status(400).json({ error: 'Categoria inválida.' });
+      const { categories: allCats } = await getAllCategoriesAdmin();
+      if (!category || !allCats.some((c) => c.id === category)) {
+        res.status(400).json({ error: 'Categoria inválida ou não cadastrada.' });
         return;
       }
 
@@ -665,6 +708,325 @@ async function startServer() {
 
   app.get('/api/admin/schema', requireAdmin, (_req: Request, res: Response) => {
     res.json({ schemaSql: generateFullHostingerSql() });
+  });
+
+  // Protected Admin Categories CRUD
+  app.get('/api/admin/categories', requireAdmin, async (_req: Request, res: Response) => {
+    try {
+      const result = await getAllCategoriesAdmin();
+      res.json(result);
+    } catch {
+      res.status(500).json({ error: 'Erro ao listar categorias.' });
+    }
+  });
+
+  const handleUpsertCategory = async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ error: 'Dados da categoria inválidos.' });
+        return;
+      }
+
+      const name = sanitizeString(body.name, 120);
+      if (!name) {
+        res.status(400).json({ error: 'Nome da categoria é obrigatório.' });
+        return;
+      }
+      const shortName = sanitizeString(body.shortName, 60) || name.slice(0, 60);
+      const description = sanitizeString(body.description, 500);
+      const pageRange = sanitizeString(body.pageRange, 32) || '-';
+      const rawIcon = sanitizeString(body.iconName, 40);
+      const iconName = VALID_ICONS.has(rawIcon) ? rawIcon : 'Sparkles';
+      const rawColor = sanitizeString(body.badgeColor, 32);
+      const badgeColor = VALID_BADGE_COLORS.has(rawColor) ? rawColor : 'emerald';
+      const sortOrder = Math.max(0, Math.min(9999, Math.trunc(Number(body.sortOrder) || 0)));
+      const active = body.active === undefined ? true : Boolean(body.active);
+
+      const paramId = typeof req.params.id === 'string' ? sanitizeString(req.params.id, 64) : '';
+      const rawId = paramId || sanitizeString(body.id, 64);
+      const slugSource = rawId || name;
+      const slug = slugSource
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 64);
+
+      if (!slug || slug.length < 2) {
+        res.status(400).json({ error: 'Identificador da categoria inválido.' });
+        return;
+      }
+
+      const existing = await getAllCategoriesAdmin();
+      if (!paramId && existing.categories.some((c) => c.id === slug)) {
+        res.status(400).json({ error: `Já existe uma categoria com o identificador "${slug}".` });
+        return;
+      }
+
+      const rawParentId = sanitizeString(body.parentId, 64);
+      let parentId: string | null = null;
+      if (rawParentId) {
+        if (rawParentId === slug) {
+          res.status(400).json({ error: 'Uma categoria não pode ser subcategoria de si mesma.' });
+          return;
+        }
+        const parentCat = existing.categories.find((c) => c.id === rawParentId);
+        if (!parentCat) {
+          res.status(400).json({ error: 'Categoria principal informada não existe.' });
+          return;
+        }
+        if (parentCat.parentId) {
+          res.status(400).json({ error: 'Selecione uma categoria principal (não uma subcategoria) como pai.' });
+          return;
+        }
+        parentId = parentCat.id;
+      }
+
+      const result = await upsertCategory({
+        id: slug,
+        name,
+        shortName,
+        description,
+        pageRange,
+        iconName,
+        badgeColor,
+        parentId,
+        sortOrder,
+        active,
+      });
+      res.json(result);
+    } catch {
+      res.status(500).json({ error: 'Erro ao salvar categoria.' });
+    }
+  };
+
+  app.post('/api/admin/categories', requireAdmin, handleUpsertCategory);
+  app.put('/api/admin/categories/:id', requireAdmin, handleUpsertCategory);
+
+  app.patch('/api/admin/categories/:id/active', requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const categoryId = sanitizeString(req.params.id, 64);
+      if (!categoryId || typeof req.body?.active !== 'boolean') {
+        res.status(400).json({ error: 'Parâmetros inválidos para atualizar categoria.' });
+        return;
+      }
+      const result = await toggleCategoryActiveInDb(categoryId, req.body.active);
+      if (!result.updated) {
+        res.status(404).json({ error: 'Categoria não encontrada.' });
+        return;
+      }
+      res.json(result);
+    } catch {
+      res.status(500).json({ error: 'Erro ao atualizar status da categoria.' });
+    }
+  });
+
+  app.delete('/api/admin/categories/:id', requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const categoryId = sanitizeString(req.params.id, 64);
+      if (!categoryId) {
+        res.status(400).json({ error: 'ID da categoria inválido.' });
+        return;
+      }
+      const result = await deleteCategoryInDb(categoryId);
+      if (!result.deleted) {
+        res.status(result.reason ? 400 : 404).json({
+          error: result.reason || 'Categoria não encontrada.',
+        });
+        return;
+      }
+      res.json(result);
+    } catch {
+      res.status(500).json({ error: 'Erro ao excluir categoria.' });
+    }
+  });
+
+  // Protected Admin Users CRUD (Master Admin only)
+  app.get('/api/admin/users', requireAdmin, requireMasterAdmin, async (_req: Request, res: Response) => {
+    try {
+      const result = await listAdminUsersFromDb();
+      res.json({
+        users: result.users,
+        source: result.source,
+        envAdminEmail: getEnvAdminEmail(),
+      });
+    } catch {
+      res.status(500).json({ error: 'Erro ao listar usuários.' });
+    }
+  });
+
+  app.post('/api/admin/users', requireAdmin, requireMasterAdmin, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ error: 'Dados do usuário inválidos.' });
+        return;
+      }
+      const name = sanitizeString(body.name, 120);
+      const email = sanitizeString(body.email, 160).toLowerCase();
+      const password = typeof body.password === 'string' ? body.password.trim() : '';
+      const rawRole = sanitizeString(body.role, 32);
+      const role: AdminRole = rawRole === 'admin' ? 'admin' : 'operador';
+      const active = body.active === undefined ? true : Boolean(body.active);
+
+      if (!name) {
+        res.status(400).json({ error: 'Informe o nome do usuário.' });
+        return;
+      }
+      if (!email || email.length < 3 || /\s/.test(email)) {
+        res.status(400).json({ error: 'Informe um login ou e-mail válido (sem espaços, mín. 3 caracteres).' });
+        return;
+      }
+      if (password.length < 6) {
+        res.status(400).json({ error: 'A senha precisa ter pelo menos 6 caracteres.' });
+        return;
+      }
+
+      const envEmail = getEnvAdminEmail();
+      if (envEmail && email === envEmail) {
+        res.status(400).json({ error: 'Este login já pertence ao administrador configurado no .env.' });
+        return;
+      }
+
+      const result = await createAdminUserInDb({
+        name,
+        email,
+        passwordHash: hashPassword(password),
+        role,
+        active,
+      });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'Não foi possível criar o usuário.' });
+        return;
+      }
+      res.status(201).json(result);
+    } catch {
+      res.status(500).json({ error: 'Erro ao criar usuário.' });
+    }
+  });
+
+  app.put('/api/admin/users/:id', requireAdmin, requireMasterAdmin, async (req: AuthenticatedAdminRequest, res: Response) => {
+    try {
+      const userId = Number(req.params.id);
+      if (!Number.isInteger(userId) || userId <= 0) {
+        res.status(400).json({ error: 'ID do usuário inválido.' });
+        return;
+      }
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ error: 'Dados do usuário inválidos.' });
+        return;
+      }
+
+      const name = sanitizeString(body.name, 120);
+      const email = sanitizeString(body.email, 160).toLowerCase();
+      const password = typeof body.password === 'string' ? body.password.trim() : '';
+      const rawRole = sanitizeString(body.role, 32);
+      const role: AdminRole = rawRole === 'admin' ? 'admin' : 'operador';
+      const active = body.active === undefined ? true : Boolean(body.active);
+
+      if (!name) {
+        res.status(400).json({ error: 'Informe o nome do usuário.' });
+        return;
+      }
+      if (!email || email.length < 3 || /\s/.test(email)) {
+        res.status(400).json({ error: 'Informe um login ou e-mail válido (sem espaços, mín. 3 caracteres).' });
+        return;
+      }
+      if (password && password.length < 6) {
+        res.status(400).json({ error: 'A nova senha precisa ter pelo menos 6 caracteres.' });
+        return;
+      }
+
+      const envEmail = getEnvAdminEmail();
+      if (envEmail && email === envEmail) {
+        res.status(400).json({ error: 'Este login já pertence ao administrador configurado no .env.' });
+        return;
+      }
+
+      const listRes = await listAdminUsersFromDb();
+      const targetUser = listRes.users.find((u) => u.id === userId);
+      if (targetUser && req.adminEmail && targetUser.email.toLowerCase() === req.adminEmail.toLowerCase()) {
+        if (!active) {
+          res.status(400).json({ error: 'Você não pode desativar o seu próprio usuário enquanto está conectado.' });
+          return;
+        }
+        if (role !== 'admin') {
+          res.status(400).json({ error: 'Você não pode remover o seu próprio perfil de Administrador.' });
+          return;
+        }
+      }
+
+      const result = await updateAdminUserInDb(userId, {
+        name,
+        email,
+        role,
+        active,
+        passwordHash: password ? hashPassword(password) : undefined,
+      });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'Erro ao atualizar usuário.' });
+        return;
+      }
+      res.json(result);
+    } catch {
+      res.status(500).json({ error: 'Erro ao atualizar usuário.' });
+    }
+  });
+
+  app.patch('/api/admin/users/:id/active', requireAdmin, requireMasterAdmin, async (req: AuthenticatedAdminRequest, res: Response) => {
+    try {
+      const userId = Number(req.params.id);
+      if (!Number.isInteger(userId) || userId <= 0 || typeof req.body?.active !== 'boolean') {
+        res.status(400).json({ error: 'Parâmetros inválidos.' });
+        return;
+      }
+      const listRes = await listAdminUsersFromDb();
+      const targetUser = listRes.users.find((u) => u.id === userId);
+      if (
+        targetUser &&
+        req.adminEmail &&
+        targetUser.email.toLowerCase() === req.adminEmail.toLowerCase() &&
+        !req.body.active
+      ) {
+        res.status(400).json({ error: 'Você não pode desativar seu próprio acesso.' });
+        return;
+      }
+      const result = await toggleAdminUserActiveInDb(userId, req.body.active);
+      if (!result.updated) {
+        res.status(404).json({ error: 'Usuário não encontrado.' });
+        return;
+      }
+      res.json(result);
+    } catch {
+      res.status(500).json({ error: 'Erro ao atualizar status do usuário.' });
+    }
+  });
+
+  app.delete('/api/admin/users/:id', requireAdmin, requireMasterAdmin, async (req: AuthenticatedAdminRequest, res: Response) => {
+    try {
+      const userId = Number(req.params.id);
+      if (!Number.isInteger(userId) || userId <= 0) {
+        res.status(400).json({ error: 'ID do usuário inválido.' });
+        return;
+      }
+      const listRes = await listAdminUsersFromDb();
+      const targetUser = listRes.users.find((u) => u.id === userId);
+      if (targetUser && req.adminEmail && targetUser.email.toLowerCase() === req.adminEmail.toLowerCase()) {
+        res.status(400).json({ error: 'Você não pode excluir o usuário conectado no momento.' });
+        return;
+      }
+      const result = await deleteAdminUserInDb(userId);
+      if (!result.deleted) {
+        res.status(404).json({ error: 'Usuário não encontrado.' });
+        return;
+      }
+      res.json(result);
+    } catch {
+      res.status(500).json({ error: 'Erro ao excluir usuário.' });
+    }
   });
 
   // Unknown API endpoints return 404 JSON instead of HTML fallback

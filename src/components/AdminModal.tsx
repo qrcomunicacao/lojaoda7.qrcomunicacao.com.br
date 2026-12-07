@@ -8,13 +8,9 @@ import {
   RefreshCw,
   ShoppingBag,
   Package,
-  Copy,
-  Download,
-  Check,
   Plus,
   Edit3,
   LogOut,
-  Server,
   Upload,
   Image as ImageIcon,
   Power,
@@ -22,9 +18,12 @@ import {
   Search,
   ArrowLeft,
   Trash2,
+  Tags,
+  Users,
+  Shield,
 } from 'lucide-react';
 import { CATEGORIES } from '../data/categories';
-import type { CategoryId, Product, ProductVariant } from '../types/catalog';
+import type { CategoryId, CategoryInfo, Product, ProductVariant } from '../types/catalog';
 import { formatCurrency } from '../utils/whatsapp';
 
 interface AdminModalProps {
@@ -33,8 +32,24 @@ interface AdminModalProps {
   onCatalogUpdated: () => void;
 }
 
-type AdminTab = 'orders' | 'products' | 'mysql';
+type AdminTab = 'orders' | 'products' | 'categories' | 'users';
 type OrderStatus = 'novo' | 'separado' | 'entregue' | 'cancelado';
+type AdminRole = 'admin' | 'operador';
+
+interface AdminCategory extends CategoryInfo {
+  sortOrder: number;
+  active: boolean;
+  productCount: number;
+}
+
+interface AdminUser {
+  id: number;
+  name: string;
+  email: string;
+  role: AdminRole;
+  active: boolean;
+  createdAt: string;
+}
 
 interface AdminOrderItem {
   id?: number;
@@ -131,6 +146,7 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
   // Token mantido exclusivamente em memória de estado React (nunca em localStorage/sessionStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminEmail, setAdminEmail] = useState<string>('');
+  const [adminRole, setAdminRole] = useState<AdminRole>('admin');
   const [statusInfo, setStatusInfo] = useState<AdminStatusResponse | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
 
@@ -183,15 +199,33 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
   const [imageUploading, setImageUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // MySQL & Password settings state
-  const [schemaSql, setSchemaSql] = useState('');
-  const [seedMessage, setSeedMessage] = useState<string | null>(null);
-  const [seedLoading, setSeedLoading] = useState(false);
-  const [copiedSql, setCopiedSql] = useState(false);
-  const [currentPw, setCurrentPw] = useState('');
-  const [newPw, setNewPw] = useState('');
-  const [pwMessage, setPwMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [pwLoading, setPwLoading] = useState(false);
+  // Categories state
+  const [categories, setCategories] = useState<AdminCategory[]>([]);
+  const [categoriesSource, setCategoriesSource] = useState<'mysql' | 'local'>('local');
+  const [categoriesLoading, setCategoriesLoading] = useState(false);
+  const [editingCategory, setEditingCategory] = useState<AdminCategory | null>(null);
+  const [isCreatingCategory, setIsCreatingCategory] = useState(false);
+  const [categorySaveLoading, setCategorySaveLoading] = useState(false);
+  const [categoryError, setCategoryError] = useState<string | null>(null);
+  const [togglingCategoryId, setTogglingCategoryId] = useState<string | null>(null);
+
+  // Users state
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [envAdminEmail, setEnvAdminEmail] = useState<string | null>(null);
+  const [usersSource, setUsersSource] = useState<'mysql' | 'local'>('local');
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [editingUser, setEditingUser] = useState<{
+    id?: number;
+    name: string;
+    email: string;
+    password: string;
+    role: AdminRole;
+    active: boolean;
+  } | null>(null);
+  const [isCreatingUser, setIsCreatingUser] = useState(false);
+  const [userSaveLoading, setUserSaveLoading] = useState(false);
+  const [userError, setUserError] = useState<string | null>(null);
+  const [togglingUserId, setTogglingUserId] = useState<number | null>(null);
 
   const fetchStatus = useCallback(async () => {
     setStatusLoading(true);
@@ -275,17 +309,57 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
     }
   }, []);
 
-  const fetchSchemaSql = useCallback(async (token: string) => {
+  const fetchCategories = useCallback(async (token: string) => {
+    setCategoriesLoading(true);
     try {
-      const res = await fetch('/api/admin/schema', {
+      const res = await fetch('/api/admin/categories', {
         headers: { Authorization: `Bearer ${token}` },
       });
+      if (res.status === 401) {
+        setAdminToken(null);
+        return;
+      }
       if (res.ok) {
-        const data = (await res.json()) as { schemaSql: string };
-        setSchemaSql(data.schemaSql);
+        const data = (await res.json()) as {
+          categories?: AdminCategory[];
+          source?: 'mysql' | 'local';
+        };
+        if (Array.isArray(data.categories)) {
+          setCategories(data.categories);
+          setCategoriesSource(data.source === 'mysql' ? 'mysql' : 'local');
+        }
       }
     } catch {
-      // ignore
+      // ignore transient error
+    } finally {
+      setCategoriesLoading(false);
+    }
+  }, []);
+
+  const fetchUsers = useCallback(async (token: string) => {
+    setUsersLoading(true);
+    try {
+      const res = await fetch('/api/admin/users', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        setAdminToken(null);
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json()) as {
+          users?: AdminUser[];
+          envAdminEmail?: string | null;
+          source?: 'mysql' | 'local';
+        };
+        setUsers(Array.isArray(data.users) ? data.users : []);
+        setEnvAdminEmail(data.envAdminEmail || null);
+        setUsersSource(data.source === 'mysql' ? 'mysql' : 'local');
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      setUsersLoading(false);
     }
   }, []);
 
@@ -298,8 +372,11 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
     if (!isOpen || !adminToken) return;
     fetchOrders(adminToken);
     fetchProducts(adminToken);
-    fetchSchemaSql(adminToken);
-  }, [isOpen, adminToken, fetchOrders, fetchProducts, fetchSchemaSql]);
+    fetchCategories(adminToken);
+    if (adminRole === 'admin') {
+      fetchUsers(adminToken);
+    }
+  }, [isOpen, adminToken, adminRole, fetchOrders, fetchProducts, fetchCategories, fetchUsers]);
 
   // Dashboard Metrics
   const dashboardStats = useMemo(() => {
@@ -356,7 +433,12 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
     e.preventDefault();
     setAuthError(null);
 
-    if (!emailInput.trim() || !emailInput.includes('@')) {
+    if (!emailInput.trim()) {
+      setAuthError('Informe o login ou e-mail do administrador.');
+      return;
+    }
+
+    if (needsFirstSetup && !emailInput.includes('@')) {
       setAuthError('Informe um e-mail válido.');
       return;
     }
@@ -383,9 +465,14 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
           passcode: passcodeInput,
         }),
       });
-      let data: { token?: string; adminEmail?: string; error?: string } = {};
+      let data: { token?: string; adminEmail?: string; adminRole?: AdminRole; error?: string } = {};
       try {
-        data = (await res.json()) as { token?: string; adminEmail?: string; error?: string };
+        data = (await res.json()) as {
+          token?: string;
+          adminEmail?: string;
+          adminRole?: AdminRole;
+          error?: string;
+        };
       } catch {
         // non-JSON response
       }
@@ -393,8 +480,13 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
         setAuthError(data.error || 'Falha na autenticação.');
         return;
       }
+      const nextRole: AdminRole = data.adminRole === 'operador' ? 'operador' : 'admin';
       setAdminToken(data.token);
       setAdminEmail(data.adminEmail || emailInput.trim().toLowerCase());
+      setAdminRole(nextRole);
+      if (nextRole !== 'admin' && activeTab === 'users') {
+        setActiveTab('orders');
+      }
       setPasscodeInput('');
       setConfirmPasscodeInput('');
       fetchStatus();
@@ -540,7 +632,7 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
       code: `CÓD. ${String(nextNum).padStart(3, '0')}`,
       codeNumber: nextNum,
       name: '',
-      category: 'limpeza-casa',
+      category: categories[0]?.id || 'limpeza-casa',
       variants: [{ id: 'unidade', label: 'Unidade', price: 0 }],
       description: '',
       highlight: '',
@@ -637,81 +729,220 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
     setEditingProduct({ ...editingProduct, variants: nextVariants });
   };
 
-  const handleSeedDatabase = async () => {
-    if (!adminToken) return;
-    setSeedLoading(true);
-    setSeedMessage(null);
-    try {
-      const res = await fetch('/api/admin/seed', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
-      });
-      const data = (await res.json()) as {
-        connected: boolean;
-        seededCount: number;
-        error?: string;
-      };
-      await fetchStatus();
-      if (data.connected) {
-        setSeedMessage(
-          data.seededCount > 0
-            ? `Tabelas verificadas e ${data.seededCount} produtos gravados no MySQL da Hostinger!`
-            : 'Conexão confirmada! As tabelas e produtos já estavam sincronizados no MySQL.'
-        );
-        fetchProducts(adminToken);
-        fetchOrders(adminToken);
-        onCatalogUpdated();
-      } else {
-        setSeedMessage(data.error || 'Configure as variáveis MYSQL_* para sincronizar com a Hostinger.');
-      }
-    } finally {
-      setSeedLoading(false);
-    }
+  // Category Handlers
+  const openNewCategoryForm = () => {
+    setIsCreatingCategory(true);
+    setCategoryError(null);
+    setEditingCategory({
+      id: '',
+      name: '',
+      shortName: '',
+      description: '',
+      pageRange: '-',
+      iconName: 'Sparkles',
+      badgeColor: 'emerald',
+      parentId: null,
+      sortOrder: categories.length + 1,
+      active: true,
+      productCount: 0,
+    });
   };
 
-  const handleChangePassword = async (e: React.FormEvent) => {
+  const openEditCategoryForm = (c: AdminCategory) => {
+    setIsCreatingCategory(false);
+    setCategoryError(null);
+    setEditingCategory({ ...c });
+  };
+
+  const handleSaveCategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminToken) return;
-    setPwMessage(null);
-    setPwLoading(true);
+    if (!adminToken || !editingCategory) return;
+    setCategoryError(null);
+    setCategorySaveLoading(true);
     try {
-      const res = await fetch('/api/admin/change-password', {
-        method: 'POST',
+      const endpoint = isCreatingCategory
+        ? '/api/admin/categories'
+        : `/api/admin/categories/${encodeURIComponent(editingCategory.id)}`;
+      const method = isCreatingCategory ? 'POST' : 'PUT';
+      const res = await fetch(endpoint, {
+        method,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${adminToken}`,
         },
-        body: JSON.stringify({ currentPassword: currentPw, newPassword: newPw }),
+        body: JSON.stringify(editingCategory),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
-      if (!res.ok || !data.ok) {
-        setPwMessage({ type: 'err', text: data.error || 'Erro ao alterar senha.' });
+      const data = (await res.json()) as { category?: AdminCategory; error?: string };
+      if (!res.ok || !data.category) {
+        setCategoryError(data.error || 'Erro ao salvar categoria.');
         return;
       }
-      setCurrentPw('');
-      setNewPw('');
-      setPwMessage({ type: 'ok', text: 'Senha atualizada com sucesso!' });
+      setEditingCategory(null);
+      setIsCreatingCategory(false);
+      await fetchCategories(adminToken);
+      onCatalogUpdated();
+    } catch {
+      setCategoryError('Erro de comunicação ao salvar categoria.');
     } finally {
-      setPwLoading(false);
+      setCategorySaveLoading(false);
     }
   };
 
-  const handleCopySql = () => {
-    if (!schemaSql) return;
-    navigator.clipboard.writeText(schemaSql);
-    setCopiedSql(true);
-    setTimeout(() => setCopiedSql(false), 2000);
+  const handleToggleCategoryActive = async (c: AdminCategory) => {
+    if (!adminToken) return;
+    const nextActive = !c.active;
+    setTogglingCategoryId(c.id);
+    try {
+      const res = await fetch(`/api/admin/categories/${encodeURIComponent(c.id)}/active`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ active: nextActive }),
+      });
+      if (res.status === 401) {
+        setAdminToken(null);
+        return;
+      }
+      if (res.ok) {
+        setCategories((prev) =>
+          prev.map((item) => (item.id === c.id ? { ...item, active: nextActive } : item))
+        );
+        onCatalogUpdated();
+      }
+    } finally {
+      setTogglingCategoryId(null);
+    }
   };
 
-  const handleDownloadSql = () => {
-    if (!schemaSql) return;
-    const blob = new Blob([schemaSql], { type: 'text/sql;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'lojao-da-7-hostinger.sql';
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleDeleteCategory = async (c: AdminCategory) => {
+    if (!adminToken) return;
+    setCategoryError(null);
+    if (!window.confirm(`Deseja excluir a categoria "${c.name}"?`)) return;
+    try {
+      const res = await fetch(`/api/admin/categories/${encodeURIComponent(c.id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      const data = (await res.json()) as { deleted?: boolean; error?: string };
+      if (!res.ok) {
+        setCategoryError(data.error || 'Não foi possível excluir a categoria.');
+        return;
+      }
+      await fetchCategories(adminToken);
+      onCatalogUpdated();
+    } catch {
+      setCategoryError('Erro de comunicação ao excluir categoria.');
+    }
+  };
+
+  // User Handlers
+  const openNewUserForm = () => {
+    setIsCreatingUser(true);
+    setUserError(null);
+    setEditingUser({
+      name: '',
+      email: '',
+      password: '',
+      role: 'operador',
+      active: true,
+    });
+  };
+
+  const openEditUserForm = (u: AdminUser) => {
+    setIsCreatingUser(false);
+    setUserError(null);
+    setEditingUser({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      password: '',
+      role: u.role,
+      active: u.active,
+    });
+  };
+
+  const handleSaveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken || !editingUser) return;
+    setUserError(null);
+    if (isCreatingUser && editingUser.password.trim().length < 6) {
+      setUserError('A senha precisa ter pelo menos 6 caracteres.');
+      return;
+    }
+    setUserSaveLoading(true);
+    try {
+      const endpoint = isCreatingUser
+        ? '/api/admin/users'
+        : `/api/admin/users/${editingUser.id}`;
+      const method = isCreatingUser ? 'POST' : 'PUT';
+      const res = await fetch(endpoint, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(editingUser),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setUserError(data.error || 'Erro ao salvar usuário.');
+        return;
+      }
+      setEditingUser(null);
+      setIsCreatingUser(false);
+      await fetchUsers(adminToken);
+    } catch {
+      setUserError('Erro de comunicação ao salvar usuário.');
+    } finally {
+      setUserSaveLoading(false);
+    }
+  };
+
+  const handleToggleUserActive = async (u: AdminUser) => {
+    if (!adminToken) return;
+    setUserError(null);
+    const nextActive = !u.active;
+    setTogglingUserId(u.id);
+    try {
+      const res = await fetch(`/api/admin/users/${u.id}/active`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ active: nextActive }),
+      });
+      const data = (await res.json()) as { updated?: boolean; error?: string };
+      if (!res.ok) {
+        setUserError(data.error || 'Erro ao atualizar status do usuário.');
+        return;
+      }
+      setUsers((prev) => prev.map((item) => (item.id === u.id ? { ...item, active: nextActive } : item)));
+    } finally {
+      setTogglingUserId(null);
+    }
+  };
+
+  const handleDeleteUser = async (u: AdminUser) => {
+    if (!adminToken) return;
+    setUserError(null);
+    if (!window.confirm(`Deseja excluir o usuário "${u.name}" (${u.email})?`)) return;
+    try {
+      const res = await fetch(`/api/admin/users/${u.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      const data = (await res.json()) as { deleted?: boolean; error?: string };
+      if (!res.ok) {
+        setUserError(data.error || 'Não foi possível excluir o usuário.');
+        return;
+      }
+      await fetchUsers(adminToken);
+    } catch {
+      setUserError('Erro de comunicação ao excluir usuário.');
+    }
   };
 
   return (
@@ -791,7 +1022,9 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
                     <span>
                       {needsFirstSetup
                         ? 'Defina seu e-mail e senha exclusivos para gerenciar pedidos, estoque, textos e fotos.'
-                        : 'Entre com seu e-mail e senha de administrador.'}
+                        : statusInfo?.envConfigured
+                        ? 'Entre com o login e senha cadastrados nas variáveis de ambiente (.env / Secrets).'
+                        : 'Entre com seu login/e-mail e senha de administrador.'}
                     </span>
                   </p>
                 </div>
@@ -806,15 +1039,16 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
               <form onSubmit={handleAuthSubmit} className="space-y-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    E-mail do Administrador
+                    {needsFirstSetup ? 'E-mail do Administrador' : 'Login ou E-mail do Administrador'}
                   </label>
                   <div className="relative">
                     <Mail className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                     <input
-                      type="email"
+                      type={needsFirstSetup ? 'email' : 'text'}
+                      autoComplete="username"
                       value={emailInput}
                       onChange={(e) => setEmailInput(e.target.value)}
-                      placeholder="seuemail@dominio.com"
+                      placeholder={needsFirstSetup ? 'seuemail@dominio.com' : 'Login ou e-mail cadastrado'}
                       className="w-full pl-9 pr-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-emerald-600"
                       required
                       autoFocus
@@ -949,16 +1183,31 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
 
                 <button
                   type="button"
-                  onClick={() => setActiveTab('mysql')}
+                  onClick={() => setActiveTab('categories')}
                   className={`px-4 py-2.5 text-xs font-bold rounded-t-xl border-b-2 transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap ${
-                    activeTab === 'mysql'
+                    activeTab === 'categories'
                       ? 'bg-white text-emerald-800 border-emerald-700'
                       : 'text-slate-600 border-transparent hover:text-slate-900'
                   }`}
                 >
-                  <Server className="w-4 h-4" />
-                  <span>Banco MySQL e Conta</span>
+                  <Tags className="w-4 h-4" />
+                  <span>Categorias ({categories.length})</span>
                 </button>
+
+                {adminRole === 'admin' && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('users')}
+                    className={`px-4 py-2.5 text-xs font-bold rounded-t-xl border-b-2 transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap ${
+                      activeTab === 'users'
+                        ? 'bg-white text-emerald-800 border-emerald-700'
+                        : 'text-slate-600 border-transparent hover:text-slate-900'
+                    }`}
+                  >
+                    <Users className="w-4 h-4" />
+                    <span>Usuários ({users.length + (envAdminEmail ? 1 : 0)})</span>
+                  </button>
+                )}
               </div>
 
               {/* Tab Content */}
@@ -1536,11 +1785,36 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
                                 }
                                 className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
                               >
-                                {CATEGORIES.map((c) => (
-                                  <option key={c.id} value={c.id}>
-                                    {c.name}
-                                  </option>
-                                ))}
+                                {(() => {
+                                  const sourceCats = categories.length > 0 ? categories : CATEGORIES;
+                                  const parents = sourceCats.filter((c) => !c.parentId);
+                                  const orphans = sourceCats.filter(
+                                    (c) => c.parentId && !parents.some((p) => p.id === c.parentId)
+                                  );
+                                  return (
+                                    <>
+                                      {parents.map((parent) => {
+                                        const subs = sourceCats.filter((c) => c.parentId === parent.id);
+                                        return (
+                                          <React.Fragment key={parent.id}>
+                                            <option value={parent.id}>{parent.name}</option>
+                                            {subs.map((sub) => (
+                                              <option key={sub.id} value={sub.id}>
+                                                {'\u00A0\u00A0↳ '}
+                                                {sub.name}
+                                              </option>
+                                            ))}
+                                          </React.Fragment>
+                                        );
+                                      })}
+                                      {orphans.map((c) => (
+                                        <option key={c.id} value={c.id}>
+                                          {c.name}
+                                        </option>
+                                      ))}
+                                    </>
+                                  );
+                                })()}
                               </select>
                             </div>
 
@@ -1867,136 +2141,695 @@ export const AdminModal: React.FC<AdminModalProps> = ({ isOpen, onClose, onCatal
                 </div>
               )}
 
-              {/* TAB 3: HOSTINGER MYSQL & ACCOUNT */}
-              {activeTab === 'mysql' && (
-                <div key="tab-mysql" className="space-y-5">
-                  {/* Change Password Card */}
-                  {!statusInfo?.envConfigured && (
-                    <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
-                      <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                        <KeyRound className="w-4 h-4 text-emerald-700" />
-                        <span>Alterar Senha do Administrador ({adminEmail})</span>
-                      </h3>
-                      <form onSubmit={handleChangePassword} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                            Senha Atual
-                          </label>
-                          <input
-                            type="password"
-                            value={currentPw}
-                            onChange={(e) => setCurrentPw(e.target.value)}
-                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
-                            required
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                            Nova Senha (mín. 6 caracteres)
-                          </label>
-                          <input
-                            type="password"
-                            value={newPw}
-                            onChange={(e) => setNewPw(e.target.value)}
-                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
-                            required
-                          />
-                        </div>
+              {/* TAB 3: CATEGORIES */}
+              {activeTab === 'categories' && (
+                <div key="tab-categories" className="space-y-4">
+                  {editingCategory ? (
+                    <form
+                      onSubmit={handleSaveCategory}
+                      className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4 shadow-xs"
+                    >
+                      <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                        <h3 className="text-sm font-bold text-slate-900">
+                          {isCreatingCategory
+                            ? 'Nova Categoria de Produtos'
+                            : `Editar Categoria: ${editingCategory.name}`}
+                        </h3>
                         <button
-                          type="submit"
-                          disabled={pwLoading}
-                          className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg cursor-pointer disabled:opacity-60"
+                          type="button"
+                          onClick={() => {
+                            setEditingCategory(null);
+                            setIsCreatingCategory(false);
+                            setCategoryError(null);
+                          }}
+                          className="text-xs text-slate-500 hover:text-slate-900 cursor-pointer"
                         >
-                          {pwLoading ? 'Atualizando...' : 'Atualizar Senha'}
+                          Cancelar
                         </button>
-                      </form>
-                      {pwMessage && (
-                        <p
-                          className={`text-xs font-semibold px-3 py-2 rounded-lg border ${
-                            pwMessage.type === 'ok'
-                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                              : 'bg-rose-50 border-rose-200 text-rose-800'
-                          }`}
-                        >
-                          {pwMessage.text}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Nome Completo *
+                          </label>
+                          <input
+                            type="text"
+                            value={editingCategory.name}
+                            onChange={(e) =>
+                              setEditingCategory({ ...editingCategory, name: e.target.value })
+                            }
+                            placeholder="Ex: Limpeza da casa"
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                            required
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Nome Curto (barra de filtros) *
+                          </label>
+                          <input
+                            type="text"
+                            value={editingCategory.shortName}
+                            onChange={(e) =>
+                              setEditingCategory({ ...editingCategory, shortName: e.target.value })
+                            }
+                            placeholder="Ex: Casa"
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                            required
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Identificador (slug)
+                          </label>
+                          <input
+                            type="text"
+                            value={editingCategory.id}
+                            disabled={!isCreatingCategory}
+                            onChange={(e) =>
+                              setEditingCategory({ ...editingCategory, id: e.target.value })
+                            }
+                            placeholder="Gerado automaticamente se vazio"
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg disabled:bg-slate-100 disabled:text-slate-500"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Categoria Principal / Pai (opcional)
+                          </label>
+                          {(() => {
+                            const hasChildren =
+                              !isCreatingCategory &&
+                              categories.some((c) => c.parentId === editingCategory.id);
+                            const parentOptions = categories.filter(
+                              (c) => !c.parentId && c.id !== editingCategory.id
+                            );
+                            return (
+                              <>
+                                <select
+                                  value={editingCategory.parentId || ''}
+                                  disabled={hasChildren}
+                                  onChange={(e) =>
+                                    setEditingCategory({
+                                      ...editingCategory,
+                                      parentId: e.target.value ? e.target.value : null,
+                                    })
+                                  }
+                                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white disabled:bg-slate-100 disabled:text-slate-500"
+                                >
+                                  <option value="">Nenhuma (Categoria principal)</option>
+                                  {parentOptions.map((parent) => (
+                                    <option key={parent.id} value={parent.id}>
+                                      Subcategoria de: {parent.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                {hasChildren && (
+                                  <p className="text-[10px] text-amber-700 mt-1">
+                                    Esta categoria possui subcategorias e não pode se tornar subcategoria.
+                                  </p>
+                                )}
+                              </>
+                            );
+                          })()}
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Descrição
+                          </label>
+                          <input
+                            type="text"
+                            value={editingCategory.description}
+                            onChange={(e) =>
+                              setEditingCategory({ ...editingCategory, description: e.target.value })
+                            }
+                            placeholder="Resumo exibido no cabeçalho da seção..."
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Ordem de Exibição
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={editingCategory.sortOrder}
+                            onChange={(e) =>
+                              setEditingCategory({
+                                ...editingCategory,
+                                sortOrder: Number(e.target.value) || 0,
+                              })
+                            }
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg tabular-nums"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Páginas do Catálogo PDF
+                          </label>
+                          <input
+                            type="text"
+                            value={editingCategory.pageRange}
+                            onChange={(e) =>
+                              setEditingCategory({ ...editingCategory, pageRange: e.target.value })
+                            }
+                            placeholder="Ex: 03 - 06"
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Ícone
+                          </label>
+                          <select
+                            value={editingCategory.iconName}
+                            onChange={(e) =>
+                              setEditingCategory({ ...editingCategory, iconName: e.target.value })
+                            }
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                          >
+                            <option value="Sparkles">Brilho / Limpeza</option>
+                            <option value="Layers">Camadas / Pisos</option>
+                            <option value="Shirt">Roupas / Lavanderia</option>
+                            <option value="HeartHandshake">Perfumes / Cuidados</option>
+                            <option value="Wrench">Ferramentas / Mops</option>
+                            <option value="Brush">Escovas / Panos</option>
+                            <option value="Trash2">Sacos de Lixo</option>
+                            <option value="Droplets">Água / Piscina</option>
+                            <option value="Package">Embalagens / Geral</option>
+                            <option value="Tag">Etiqueta / Ofertas</option>
+                            <option value="Star">Destaque</option>
+                            <option value="Grid">Grade</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Cor do Ícone
+                          </label>
+                          <select
+                            value={editingCategory.badgeColor}
+                            onChange={(e) =>
+                              setEditingCategory({ ...editingCategory, badgeColor: e.target.value })
+                            }
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                          >
+                            <option value="emerald">Verde Esmeralda</option>
+                            <option value="teal">Verde Água (Teal)</option>
+                            <option value="amber">Âmbar / Dourado</option>
+                            <option value="indigo">Índigo</option>
+                            <option value="rose">Rosa</option>
+                            <option value="blue">Azul</option>
+                            <option value="cyan">Ciano</option>
+                            <option value="zinc">Cinza</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer pt-1">
+                        <input
+                          type="checkbox"
+                          checked={editingCategory.active}
+                          onChange={(e) =>
+                            setEditingCategory({ ...editingCategory, active: e.target.checked })
+                          }
+                        />
+                        <span>Categoria ativa (visível na loja)</span>
+                      </label>
+
+                      {categoryError && (
+                        <p className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 px-3 py-2 rounded-lg">
+                          {categoryError}
                         </p>
                       )}
-                    </div>
+
+                      <div className="flex justify-end gap-2 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingCategory(null);
+                            setIsCreatingCategory(false);
+                            setCategoryError(null);
+                          }}
+                          className="px-4 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={categorySaveLoading}
+                          className="px-5 py-2 text-xs font-bold bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl cursor-pointer disabled:opacity-60"
+                        >
+                          {categorySaveLoading ? 'Salvando...' : 'Salvar Categoria'}
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900">
+                            Categorias de Produtos ({categories.length})
+                          </h3>
+                          <p className="text-[11px] text-slate-500">
+                            Organize as seções exibidas na barra de filtros e no menu do catálogo.
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-slate-500">
+                            Origem:{' '}
+                            <strong>
+                              {categoriesSource === 'mysql' ? 'MySQL Hostinger' : 'Catálogo local'}
+                            </strong>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={openNewCategoryForm}
+                            className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Nova Categoria</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {categoryError && (
+                        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-semibold text-rose-800">
+                          {categoryError}
+                        </div>
+                      )}
+
+                      {categoriesLoading ? (
+                        <div className="p-8 text-center text-xs text-slate-500">
+                          Carregando categorias...
+                        </div>
+                      ) : (
+                        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                          <div className="divide-y divide-slate-100">
+                            {(() => {
+                              const topLevel = categories.filter((c) => !c.parentId);
+                              const ordered: AdminCategory[] = [];
+                              topLevel.forEach((parent) => {
+                                ordered.push(parent);
+                                categories
+                                  .filter((c) => c.parentId === parent.id)
+                                  .forEach((sub) => ordered.push(sub));
+                              });
+                              categories.forEach((c) => {
+                                if (!ordered.some((o) => o.id === c.id)) {
+                                  ordered.push(c);
+                                }
+                              });
+                              return ordered.map((cat) => {
+                                const parentCat = cat.parentId
+                                  ? categories.find((c) => c.id === cat.parentId)
+                                  : null;
+                                return (
+                                  <div
+                                    key={cat.id}
+                                    className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                                      cat.parentId
+                                        ? 'sm:pl-10 bg-slate-50/60 border-l-4 border-l-emerald-500/50'
+                                        : ''
+                                    } ${cat.active ? 'hover:bg-slate-50' : 'bg-slate-100/80 opacity-75'}`}
+                                  >
+                                    <div className="min-w-0 space-y-1">
+                                      <div className="flex items-center gap-2 flex-wrap">
+                                        <span className="text-[11px] font-bold px-2 py-0.5 bg-slate-100 text-slate-700 rounded border border-slate-200 tabular-nums">
+                                          #{cat.sortOrder}
+                                        </span>
+                                        {cat.parentId && (
+                                          <span className="text-[10px] font-bold px-2 py-0.5 bg-teal-50 text-teal-800 border border-teal-200 rounded">
+                                            ↳ Subcategoria{parentCat ? ` de ${parentCat.shortName}` : ''}
+                                          </span>
+                                        )}
+                                        <span className="text-xs font-bold text-slate-900">
+                                          {cat.name}
+                                        </span>
+                                        <span className="text-[11px] text-slate-500">
+                                          ({cat.shortName})
+                                        </span>
+                                        <span className="text-[10px] font-mono px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded">
+                                          {cat.id}
+                                        </span>
+                                        <span className="text-[10px] font-semibold px-2 py-0.5 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded">
+                                          {cat.productCount} {cat.productCount === 1 ? 'produto' : 'produtos'}
+                                        </span>
+                                        {!cat.active && (
+                                          <span className="text-[10px] font-bold px-2 py-0.5 bg-rose-100 text-rose-800 rounded">
+                                            Oculta na loja
+                                          </span>
+                                        )}
+                                      </div>
+                                      {cat.description && (
+                                        <p className="text-[11px] text-slate-500">{cat.description}</p>
+                                      )}
+                                    </div>
+
+                                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                                      <button
+                                        type="button"
+                                        disabled={togglingCategoryId === cat.id}
+                                        onClick={() => handleToggleCategoryActive(cat)}
+                                        className={`px-3 py-1.5 text-xs font-bold rounded-lg flex items-center gap-1.5 border cursor-pointer transition-colors disabled:opacity-50 ${
+                                          cat.active
+                                            ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                                            : 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-200'
+                                        }`}
+                                      >
+                                        <Power className="w-3.5 h-3.5" />
+                                        <span>{cat.active ? 'Ativa' : 'Oculta'}</span>
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditCategoryForm(cat)}
+                                        className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                                      >
+                                        <Edit3 className="w-3.5 h-3.5" />
+                                        <span>Editar</span>
+                                      </button>
+
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteCategory(cat)}
+                                        className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg border border-transparent hover:border-rose-200 cursor-pointer"
+                                        title="Excluir categoria"
+                                      >
+                                        <Trash2 className="w-4 h-4" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              });
+                            })()}
+                          </div>
+                        </div>
+                      )}
+                    </>
                   )}
+                </div>
+              )}
 
-                  {/* Sync & Seed Card */}
-                  <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
-                    <div className="flex flex-wrap items-start justify-between gap-4">
-                      <div className="space-y-1">
+              {/* TAB 4: USERS */}
+              {activeTab === 'users' && adminRole === 'admin' && (
+                <div key="tab-users" className="space-y-4">
+                  {editingUser ? (
+                    <form
+                      onSubmit={handleSaveUser}
+                      className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4 shadow-xs"
+                    >
+                      <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                         <h3 className="text-sm font-bold text-slate-900">
-                          Conexão com MySQL da Hostinger
+                          {isCreatingUser ? 'Cadastrar Novo Usuário' : `Editar Usuário: ${editingUser.name}`}
                         </h3>
-                        <p className="text-xs text-slate-600 leading-relaxed max-w-2xl">
-                          Sincroniza automaticamente as tabelas de produtos, imagens, pedidos e configurações no seu banco Hostinger.
-                        </p>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={handleSeedDatabase}
-                        disabled={seedLoading}
-                        className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold rounded-xl flex items-center gap-2 cursor-pointer"
-                      >
-                        <RefreshCw className={`w-4 h-4 ${seedLoading ? 'animate-spin' : ''}`} />
-                        <span>Sincronizar Tabelas e 81 Produtos</span>
-                      </button>
-                    </div>
-
-                    {seedMessage && (
-                      <div
-                        className={`p-3 rounded-xl text-xs font-semibold border ${
-                          statusInfo?.dbConnected
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                            : 'bg-amber-50 border-amber-200 text-amber-900'
-                        }`}
-                      >
-                        {seedMessage}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* SQL Export for phpMyAdmin */}
-                  <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <h4 className="text-sm font-bold text-slate-900">
-                          Script SQL Completo (para backup / phpMyAdmin)
-                        </h4>
-                        <p className="text-xs text-slate-500">
-                          Inclui a criação das tabelas e a carga inicial dos 81 produtos.
-                        </p>
-                      </div>
-
-                      <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={handleCopySql}
-                          className="px-3 py-1.5 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                          onClick={() => {
+                            setEditingUser(null);
+                            setIsCreatingUser(false);
+                            setUserError(null);
+                          }}
+                          className="text-xs text-slate-500 hover:text-slate-900 cursor-pointer"
                         >
-                          {copiedSql ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-                          <span>{copiedSql ? 'Copiado!' : 'Copiar SQL'}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={handleDownloadSql}
-                          className="px-3 py-1.5 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white rounded-lg flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>Baixar .sql</span>
+                          Cancelar
                         </button>
                       </div>
-                    </div>
 
-                    <pre className="bg-slate-900 text-emerald-200 p-4 rounded-xl text-[11px] font-mono overflow-x-auto max-h-64 leading-relaxed">
-                      {schemaSql || 'Carregando estrutura SQL...'}
-                    </pre>
-                  </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Nome Completo *
+                          </label>
+                          <input
+                            type="text"
+                            value={editingUser.name}
+                            onChange={(e) => setEditingUser({ ...editingUser, name: e.target.value })}
+                            placeholder="Ex: João Silva"
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                            required
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Login ou E-mail de Acesso *
+                          </label>
+                          <input
+                            type="text"
+                            value={editingUser.email}
+                            onChange={(e) => setEditingUser({ ...editingUser, email: e.target.value })}
+                            placeholder="Ex: joao@lojaoda7.com.br ou joao"
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                            required
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            {isCreatingUser
+                              ? 'Senha (mín. 6 caracteres) *'
+                              : 'Nova Senha (deixe em branco para manter a atual)'}
+                          </label>
+                          <input
+                            type="password"
+                            value={editingUser.password}
+                            onChange={(e) =>
+                              setEditingUser({ ...editingUser, password: e.target.value })
+                            }
+                            placeholder={isCreatingUser ? 'Mínimo 6 caracteres' : '••••••••'}
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                            required={isCreatingUser}
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Perfil de Permissão *
+                          </label>
+                          <select
+                            value={editingUser.role}
+                            onChange={(e) =>
+                              setEditingUser({
+                                ...editingUser,
+                                role: e.target.value as AdminRole,
+                              })
+                            }
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                          >
+                            <option value="operador">Operador (Pedidos, Produtos e Categorias)</option>
+                            <option value="admin">Administrador (Acesso total + Usuários)</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer pt-1">
+                        <input
+                          type="checkbox"
+                          checked={editingUser.active}
+                          onChange={(e) =>
+                            setEditingUser({ ...editingUser, active: e.target.checked })
+                          }
+                        />
+                        <span>Usuário ativo (pode acessar o painel /adm-site)</span>
+                      </label>
+
+                      {userError && (
+                        <p className="text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 px-3 py-2 rounded-lg">
+                          {userError}
+                        </p>
+                      )}
+
+                      <div className="flex justify-end gap-2 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingUser(null);
+                            setIsCreatingUser(false);
+                            setUserError(null);
+                          }}
+                          className="px-4 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={userSaveLoading}
+                          className="px-5 py-2 text-xs font-bold bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl cursor-pointer disabled:opacity-60"
+                        >
+                          {userSaveLoading ? 'Salvando...' : 'Salvar Usuário'}
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900">
+                            Gerenciar Usuários do Painel
+                          </h3>
+                          <p className="text-[11px] text-slate-500">
+                            Cadastre operadores e administradores para acessar o /adm-site.
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-slate-500">
+                            Origem:{' '}
+                            <strong>
+                              {usersSource === 'mysql' ? 'MySQL Hostinger' : 'Memória local'}
+                            </strong>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={openNewUserForm}
+                            className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Novo Usuário</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {userError && (
+                        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-semibold text-rose-800">
+                          {userError}
+                        </div>
+                      )}
+
+                      <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                        <div className="divide-y divide-slate-100">
+                          {envAdminEmail && (
+                            <div className="p-4 bg-emerald-50/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div className="space-y-0.5">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <Shield className="w-4 h-4 text-emerald-700" />
+                                  <span className="text-xs font-bold text-slate-900">
+                                    Administrador Principal
+                                  </span>
+                                  <span className="text-[10px] font-bold px-2 py-0.5 bg-emerald-100 text-emerald-900 border border-emerald-200 rounded">
+                                    Configurado via .env / Secrets
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-slate-600 pl-6">
+                                  Login: <strong>{envAdminEmail}</strong>
+                                </p>
+                              </div>
+                              <span className="text-[11px] font-semibold text-slate-500 self-end sm:self-center">
+                                Gerenciado no servidor
+                              </span>
+                            </div>
+                          )}
+
+                          {usersLoading ? (
+                            <div className="p-8 text-center text-xs text-slate-500">
+                              Carregando usuários...
+                            </div>
+                          ) : users.length === 0 ? (
+                            <div className="p-8 text-center text-xs text-slate-500">
+                              Nenhum usuário adicional cadastrado. Clique em <strong>Novo Usuário</strong> para adicionar operadores ou outros administradores.
+                            </div>
+                          ) : (
+                            users.map((u) => {
+                              const isSelf =
+                                u.email.toLowerCase() === adminEmail.trim().toLowerCase();
+                              return (
+                                <div
+                                  key={u.id}
+                                  className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                                    u.active ? 'hover:bg-slate-50' : 'bg-slate-100/80 opacity-75'
+                                  }`}
+                                >
+                                  <div className="space-y-0.5 min-w-0">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className="text-xs font-bold text-slate-900">
+                                        {u.name}
+                                      </span>
+                                      <span
+                                        className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                          u.role === 'admin'
+                                            ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                            : 'bg-slate-100 text-slate-700 border-slate-200'
+                                        }`}
+                                      >
+                                        {u.role === 'admin' ? 'Administrador' : 'Operador'}
+                                      </span>
+                                      {isSelf && (
+                                        <span className="text-[10px] font-bold px-2 py-0.5 bg-amber-100 text-amber-900 rounded">
+                                          Você
+                                        </span>
+                                      )}
+                                      {!u.active && (
+                                        <span className="text-[10px] font-bold px-2 py-0.5 bg-rose-100 text-rose-800 rounded">
+                                          Inativo
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="text-[11px] text-slate-500">
+                                      Login: <strong>{u.email}</strong>
+                                    </p>
+                                  </div>
+
+                                  <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                                    <button
+                                      type="button"
+                                      disabled={togglingUserId === u.id || isSelf}
+                                      onClick={() => handleToggleUserActive(u)}
+                                      className={`px-3 py-1.5 text-xs font-bold rounded-lg flex items-center gap-1.5 border cursor-pointer transition-colors disabled:opacity-50 ${
+                                        u.active
+                                          ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                                          : 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-200'
+                                      }`}
+                                    >
+                                      <Power className="w-3.5 h-3.5" />
+                                      <span>{u.active ? 'Ativo' : 'Inativo'}</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditUserForm(u)}
+                                      className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                                    >
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                      <span>Editar</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      disabled={isSelf}
+                                      onClick={() => handleDeleteUser(u)}
+                                      className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg border border-transparent hover:border-rose-200 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                                      title={
+                                        isSelf
+                                          ? 'Não é possível excluir o usuário conectado'
+                                          : 'Excluir usuário'
+                                      }
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
               </div>
